@@ -1,0 +1,73 @@
+# Production-like stack: PostgreSQL + FastAPI backend + nginx-served SPA.
+#   cp .env.example .env   # then set real secrets
+#   docker compose up -d --build
+# App: http://localhost:3000   API: http://localhost:8000   (API docs are off in production)
+# ADMIN_API_KEY and IP_HASH_SALT must be random and at least 32 characters, e.g.
+#   python -c "import secrets;print(secrets.token_urlsafe(48))"
+name: feedback-forms
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ffg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-feedback_forms}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      # Compose-specific values take precedence over .env (the DB host is the "db" service)
+      # production: refuses to start with placeholder/short secrets, API docs disabled
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ffg}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-feedback_forms}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?Set ADMIN_API_KEY in .env}
+      IP_HASH_SALT: ${IP_HASH_SALT:?Set IP_HASH_SALT in .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+      OPENAI_REASONING_EFFORT: ${OPENAI_REASONING_EFFORT:-none}
+      SENTIMENT_ENABLED: ${SENTIMENT_ENABLED:-true}
+      # Behind a reverse proxy, set the proxy's IP(s) so client IPs (rate limits, IP hash) are read
+      # from X-Forwarded-For. Leave unset when the API is reached directly.
+      # FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+        VITE_PUBLIC_BASE_URL: ${VITE_PUBLIC_BASE_URL:-http://localhost:3000}
+    restart: unless-stopped
+    environment:
+      # API origin allowed in the Content-Security-Policy connect-src (scheme://host[:port])
+      API_ORIGIN: ${API_ORIGIN:-${VITE_API_URL:-http://localhost:8000}}
+    depends_on:
+      backend:
+        condition: service_healthy  # backend image has a /health HEALTHCHECK
+    ports:
+      - "3000:80"
+
+volumes:
+  postgres_data:
